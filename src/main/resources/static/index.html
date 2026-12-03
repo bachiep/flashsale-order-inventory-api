@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FlashSale Order &amp; Inventory Console v2.1</title>
+  <title>FlashSale Order &amp; Inventory Console v2.2</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2322C55E' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='13 2 3 14 12 14 11 22 21 10 12 10 13 2'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -313,6 +313,13 @@
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 12px;
+    }
+
+    .latency-strip {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 12px;
     }
 
     .metric-card {
@@ -750,6 +757,7 @@
       .metrics-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
       }
+      .latency-strip,
       .controls-grid,
       .controls-grid-2,
       .creds-grid,
@@ -782,14 +790,14 @@
         <div class="brand-text">
           <h1 class="brand-title">
             <span>FlashSale Order &amp; Inventory Console</span>
-            <span class="pill pill-cyan">v2.1</span>
+            <span class="pill pill-cyan">v2.2</span>
             <span id="healthBadge" class="pill pill-green">
               <span class="status-dot" aria-hidden="true"></span>
               <span id="healthText">Checking API...</span>
             </span>
           </h1>
           <p class="brand-subtitle">
-            Java 21 Virtual Threads &middot; Token-Bucket Rate Limiter &middot; Atomic SQL Stock Reservation &middot; Idempotency-Key &middot; Micrometer Telemetry
+            Java 21 Virtual Threads &middot; Token-Bucket Rate Limiter &middot; Atomic SQL Stock Reservation &middot; Idempotency-Key &middot; Micrometer Tail-Latency
           </p>
         </div>
       </div>
@@ -883,6 +891,19 @@
           <span class="metric-label">Rate-Limit Rejected (429)</span>
           <span id="mRateLimitRejected" class="metric-value val-red">0</span>
           <span class="metric-key">rateLimitRejected</span>
+        </div>
+      </div>
+
+      <div class="latency-strip" aria-label="Micrometer Tail-Latency Percentiles">
+        <div class="metric-card">
+          <span class="metric-label">Checkout p50 / p95 / p99 (ms)</span>
+          <span id="mCheckoutLatency" class="metric-value val-cyan">0.00 / 0.00 / 0.00 ms</span>
+          <span id="mCheckoutLatencyMeta" class="metric-key">checkoutLatency &middot; n=0 &middot; max=0.00 ms &middot; flashsale.orders.checkout.latency</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Voucher Claim p50 / p95 (ms)</span>
+          <span id="mVoucherClaimLatency" class="metric-value val-green">0.00 / 0.00 ms</span>
+          <span id="mVoucherClaimLatencyMeta" class="metric-key">voucherClaimLatency &middot; n=0 &middot; p99=0.00 ms &middot; max=0.00 ms &middot; flashsale.vouchers.claim.latency</span>
         </div>
       </div>
     </section>
@@ -1376,6 +1397,10 @@
         mVouchersClaimed: document.getElementById('mVouchersClaimed'),
         mVoucherQuotaConflicts: document.getElementById('mVoucherQuotaConflicts'),
         mRateLimitRejected: document.getElementById('mRateLimitRejected'),
+        mCheckoutLatency: document.getElementById('mCheckoutLatency'),
+        mCheckoutLatencyMeta: document.getElementById('mCheckoutLatencyMeta'),
+        mVoucherClaimLatency: document.getElementById('mVoucherClaimLatency'),
+        mVoucherClaimLatencyMeta: document.getElementById('mVoucherClaimLatencyMeta'),
         skuSelect: document.getElementById('skuSelect'),
         targetSellableInput: document.getElementById('targetSellableInput'),
         buyerCountInput: document.getElementById('buyerCountInput'),
@@ -1478,6 +1503,7 @@
         const res = await fetch(url, options);
         const latencyMs = performance.now() - started;
         const requestId = res.headers.get('X-Request-Id') || '';
+        const responseTimeMs = res.headers.get('X-Response-Time-Ms');
         const replayed = res.headers.get('X-Idempotency-Replayed');
         const rateLimitLimit = res.headers.get('X-RateLimit-Limit');
         const rateLimitRemaining = res.headers.get('X-RateLimit-Remaining');
@@ -1496,6 +1522,7 @@
           status: res.status,
           data,
           requestId,
+          responseTimeMs,
           replayed,
           rateLimitLimit,
           rateLimitRemaining,
@@ -1578,7 +1605,28 @@
         el.mVouchersClaimed.textContent = m.vouchersClaimed;
         el.mVoucherQuotaConflicts.textContent = m.voucherQuotaConflicts;
         el.mRateLimitRejected.textContent = m.rateLimitRejected ?? 0;
-        el.telemetryTimestamp.textContent = 'Snapshot: ' + m.timestamp + (res.requestId ? ' | X-Request-Id: ' + res.requestId : '');
+
+        const cl = m.checkoutLatency || { count: 0, p50Ms: 0, p95Ms: 0, p99Ms: 0, maxMs: 0 };
+        const vl = m.voucherClaimLatency || { count: 0, p50Ms: 0, p95Ms: 0, p99Ms: 0, maxMs: 0 };
+        el.mCheckoutLatency.textContent =
+          Number(cl.p50Ms || 0).toFixed(2) + ' / ' +
+          Number(cl.p95Ms || 0).toFixed(2) + ' / ' +
+          Number(cl.p99Ms || 0).toFixed(2) + ' ms';
+        el.mCheckoutLatencyMeta.textContent =
+          'checkoutLatency \u00b7 n=' + (cl.count ?? 0) +
+          ' \u00b7 max=' + Number(cl.maxMs || 0).toFixed(2) + ' ms \u00b7 flashsale.orders.checkout.latency';
+        el.mVoucherClaimLatency.textContent =
+          Number(vl.p50Ms || 0).toFixed(2) + ' / ' +
+          Number(vl.p95Ms || 0).toFixed(2) + ' ms';
+        el.mVoucherClaimLatencyMeta.textContent =
+          'voucherClaimLatency \u00b7 n=' + (vl.count ?? 0) +
+          ' \u00b7 p99=' + Number(vl.p99Ms || 0).toFixed(2) + ' ms \u00b7 max=' +
+          Number(vl.maxMs || 0).toFixed(2) + ' ms \u00b7 flashsale.vouchers.claim.latency';
+
+        el.telemetryTimestamp.textContent =
+          'Snapshot: ' + m.timestamp +
+          (res.responseTimeMs ? ' | X-Response-Time-Ms: ' + res.responseTimeMs : '') +
+          (res.requestId ? ' | X-Request-Id: ' + res.requestId : '');
       }
 
       function renderProducts(products, requestId) {

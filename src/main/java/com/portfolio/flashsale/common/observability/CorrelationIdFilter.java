@@ -5,6 +5,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.slf4j.MDC;
@@ -13,12 +14,14 @@ import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.ContentCachingResponseWrapper;
 
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class CorrelationIdFilter extends OncePerRequestFilter {
 
     public static final String REQUEST_ID_HEADER = "X-Request-Id";
+    public static final String RESPONSE_TIME_HEADER = "X-Response-Time-Ms";
     public static final String MDC_REQUEST_ID_KEY = "requestId";
     public static final String REQUEST_ID_ATTRIBUTE = CorrelationIdFilter.class.getName() + ".REQUEST_ID";
 
@@ -34,11 +37,44 @@ public class CorrelationIdFilter extends OncePerRequestFilter {
         MDC.put(MDC_REQUEST_ID_KEY, requestId);
         request.setAttribute(REQUEST_ID_ATTRIBUTE, requestId);
         response.setHeader(REQUEST_ID_HEADER, requestId);
+
         try {
-            filterChain.doFilter(request, response);
+            if (!isApiRequest(request)) {
+                filterChain.doFilter(request, response);
+                return;
+            }
+
+            ContentCachingResponseWrapper responseWrapper = response instanceof ContentCachingResponseWrapper existing
+                    ? existing
+                    : new ContentCachingResponseWrapper(response);
+            long startNanos = System.nanoTime();
+            try {
+                filterChain.doFilter(request, responseWrapper);
+            } finally {
+                double elapsedMs = (System.nanoTime() - startNanos) / 1_000_000.0d;
+                responseWrapper.setHeader(RESPONSE_TIME_HEADER, String.format(Locale.ROOT, "%.2f", elapsedMs));
+                responseWrapper.copyBodyToResponse();
+            }
         } finally {
             MDC.remove(MDC_REQUEST_ID_KEY);
         }
+    }
+
+    static boolean isApiRequest(HttpServletRequest request) {
+        String path = resolveApplicationPath(request);
+        return "/api".equals(path) || path.startsWith("/api/");
+    }
+
+    private static String resolveApplicationPath(HttpServletRequest request) {
+        String requestUri = request.getRequestURI();
+        if (requestUri == null) {
+            return "";
+        }
+        String contextPath = request.getContextPath();
+        if (StringUtils.hasText(contextPath) && requestUri.startsWith(contextPath)) {
+            return requestUri.substring(contextPath.length());
+        }
+        return requestUri;
     }
 
     public static String resolveOrGenerateRequestId(HttpServletRequest request) {

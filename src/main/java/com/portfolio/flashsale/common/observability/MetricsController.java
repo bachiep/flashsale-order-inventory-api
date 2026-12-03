@@ -21,9 +21,9 @@ public class MetricsController {
     }
 
     @GetMapping("/summary")
-    @Operation(summary = "Get a live snapshot of flash-sale Micrometer counters")
+    @Operation(summary = "Get a live snapshot of flash-sale Micrometer counters and tail-latency percentiles")
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "Live Micrometer counter summary retrieved")
+            @ApiResponse(responseCode = "200", description = "Live Micrometer counter and latency summary retrieved")
     })
     public ResponseEntity<MetricsSummaryResponse> summary() {
         return ResponseEntity.ok(flashSaleMetrics.snapshot());

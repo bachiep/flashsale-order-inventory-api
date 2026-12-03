@@ -1,0 +1,114 @@
+{
+  "version": "v2.2.0",
+  "profiles": [
+    "dev"
+  ],
+  "database": "UP",
+  "config": {
+    "requests": 100,
+    "workers": 25,
+    "stock": 15,
+    "voucherQuota": 10
+  },
+  "wave1_voucher_contention": {
+    "statuses": {
+      "201": 10,
+      "409": 15
+    },
+    "count": 25,
+    "elapsed_sec": 0.404,
+    "rps": 61.82,
+    "client_ms": {
+      "min_ms": 239.39,
+      "mean_ms": 336.21,
+      "p50_ms": 378.29,
+      "p95_ms": 385.67,
+      "p99_ms": 386.51,
+      "max_ms": 386.51
+    },
+    "server_ms": {
+      "min_ms": 201.95,
+      "mean_ms": 303.11,
+      "p50_ms": 320.62,
+      "p95_ms": 370.49,
+      "p99_ms": 374.47,
+      "max_ms": 374.47
+    },
+    "client_queuing_overhead_p95_ms": 15.18
+  },
+  "wave2_order_contention": {
+    "statuses": {
+      "201": 15,
+      "409": 85
+    },
+    "count": 100,
+    "elapsed_sec": 1.5,
+    "rps": 66.65,
+    "client_ms": {
+      "min_ms": 44.1,
+      "mean_ms": 353.63,
+      "p50_ms": 191.01,
+      "p95_ms": 1024.6,
+      "p99_ms": 1037.98,
+      "max_ms": 1059.65
+    },
+    "server_ms": {
+      "min_ms": 32.68,
+      "mean_ms": 320.44,
+      "p50_ms": 161.04,
+      "p95_ms": 980.88,
+      "p99_ms": 1020.36,
+      "max_ms": 1024.06
+    },
+    "client_queuing_overhead_p95_ms": 43.72
+  },
+  "wave3_idempotency_replay": {
+    "statuses": {
+      "201": 25
+    },
+    "count": 25,
+    "elapsed_sec": 0.683,
+    "rps": 36.6,
+    "client_ms": {
+      "min_ms": 93.15,
+      "mean_ms": 388.03,
+      "p50_ms": 402.82,
+      "p95_ms": 590.68,
+      "p99_ms": 617.23,
+      "max_ms": 617.23
+    },
+    "server_ms": {
+      "min_ms": 68.24,
+      "mean_ms": 352.88,
+      "p50_ms": 372.01,
+      "p95_ms": 575.31,
+      "p99_ms": 580.78,
+      "max_ms": 580.78
+    },
+    "client_queuing_overhead_p95_ms": 15.37
+  },
+  "micrometerTimers": {
+    "checkoutLatency": {
+      "count": 126,
+      "p50Ms": 167.51,
+      "p95Ms": 737.94,
+      "p99Ms": 747.24,
+      "maxMs": 747.24
+    },
+    "voucherClaimLatency": {
+      "count": 25,
+      "p50Ms": 45.61,
+      "p95Ms": 267.91,
+      "p99Ms": 270.81,
+      "maxMs": 270.81
+    }
+  },
+  "metricsDeltas": {
+    "ordersReserved": 16,
+    "oversellConflicts": 85,
+    "idempotentReplays": 24,
+    "vouchersClaimed": 10,
+    "voucherQuotaConflicts": 15
+  },
+  "oversells": 0
+}
