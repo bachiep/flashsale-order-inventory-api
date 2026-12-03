@@ -18,6 +18,7 @@ import com.portfolio.flashsale.auth.repository.UserRepository;
 import com.portfolio.flashsale.auth.security.JwtService;
 import com.portfolio.flashsale.catalog.domain.Product;
 import com.portfolio.flashsale.catalog.repository.ProductRepository;
+import com.portfolio.flashsale.common.ratelimit.FlashSaleRateLimitFilter;
 import com.portfolio.flashsale.order.repository.IdempotencyRecordRepository;
 import com.portfolio.flashsale.order.repository.OrderRepository;
 import com.portfolio.flashsale.voucher.domain.DiscountType;
@@ -83,9 +84,13 @@ class ObservabilityIntegrationTest {
     @Autowired
     private Clock clock;
 
+    @Autowired
+    private FlashSaleRateLimitFilter rateLimitFilter;
+
     @BeforeEach
     @AfterEach
     void cleanAll() {
+        rateLimitFilter.clearBuckets();
         idempotencyRecordRepository.deleteAll();
         orderRepository.deleteAll();
         voucherClaimRepository.deleteAll();
@@ -285,6 +290,99 @@ class ObservabilityIntegrationTest {
         assertThat(after.ordersCancelled() - before.ordersCancelled()).isEqualTo(1L);
         assertThat(after.ordersConfirmed() - before.ordersConfirmed()).isEqualTo(1L);
         assertThat(after.timestamp()).isNotNull();
+
+        assertThat(after.checkoutLatency()).isNotNull();
+        assertThat(after.checkoutLatency().count() - before.checkoutLatency().count()).isEqualTo(4L);
+        assertThat(after.checkoutLatency().p50Ms()).isGreaterThanOrEqualTo(0.0d);
+        assertThat(after.checkoutLatency().p95Ms()).isGreaterThanOrEqualTo(after.checkoutLatency().p50Ms());
+        assertThat(after.checkoutLatency().p99Ms()).isGreaterThanOrEqualTo(after.checkoutLatency().p95Ms());
+        assertThat(after.checkoutLatency().maxMs()).isGreaterThanOrEqualTo(after.checkoutLatency().p95Ms());
+
+        assertThat(after.voucherClaimLatency()).isNotNull();
+        assertThat(after.voucherClaimLatency().count() - before.voucherClaimLatency().count()).isEqualTo(2L);
+        assertThat(after.voucherClaimLatency().p50Ms()).isGreaterThanOrEqualTo(0.0d);
+        assertThat(after.voucherClaimLatency().p95Ms()).isGreaterThanOrEqualTo(after.voucherClaimLatency().p50Ms());
+        assertThat(after.voucherClaimLatency().p99Ms()).isGreaterThanOrEqualTo(after.voucherClaimLatency().p95Ms());
+        assertThat(after.voucherClaimLatency().maxMs()).isGreaterThanOrEqualTo(after.voucherClaimLatency().p95Ms());
+    }
+
+    @Test
+    void responseTimeHeaderIsEmittedAcrossSuccessConflictAndRateLimitedEndpoints() throws Exception {
+        Instant now = clock.instant();
+        User buyer = userRepository.save(new User(
+                "timing-buyer@flashsale.local",
+                passwordEncoder.encode("Pass@1234"),
+                "Timing Buyer",
+                Role.ROLE_CUSTOMER,
+                now
+        ));
+        String buyerToken = jwtService.generateAccessToken(buyer);
+
+        Product product = productRepository.save(new Product(
+                "FS-TIME-1",
+                "Timing Monitor",
+                "240Hz OLED",
+                "Displays",
+                new BigDecimal("250.00"),
+                true,
+                1,
+                now
+        ));
+        voucherRepository.save(new FlashVoucher(
+                "TIME15",
+                DiscountType.FIXED_AMOUNT,
+                new BigDecimal("15.00"),
+                new BigDecimal("50.00"),
+                10,
+                now.minusSeconds(60),
+                now.plusSeconds(3600),
+                true,
+                now
+        ));
+
+        MvcResult listProducts = mockMvc.perform(get("/api/v1/products"))
+                .andExpect(status().isOk())
+                .andExpect(header().exists(CorrelationIdFilter.RESPONSE_TIME_HEADER))
+                .andReturn();
+        assertValidResponseTimeHeader(listProducts);
+
+        String orderPayload = "{\"items\":[{\"productId\":" + product.getId() + ",\"quantity\":1}]}";
+        MvcResult createOrder = mockMvc.perform(post("/api/v1/orders")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + buyerToken)
+                        .header("Idempotency-Key", "timing-order-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(orderPayload))
+                .andExpect(status().isCreated())
+                .andExpect(header().exists(CorrelationIdFilter.RESPONSE_TIME_HEADER))
+                .andReturn();
+        assertValidResponseTimeHeader(createOrder);
+
+        MvcResult oversellOrder = mockMvc.perform(post("/api/v1/orders")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + buyerToken)
+                        .header("Idempotency-Key", "timing-order-2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(orderPayload))
+                .andExpect(status().isConflict())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.errorCode").value("INSUFFICIENT_STOCK"))
+                .andExpect(header().exists(CorrelationIdFilter.RESPONSE_TIME_HEADER))
+                .andReturn();
+        assertValidResponseTimeHeader(oversellOrder);
+
+        MvcResult rateLimitedClaim = null;
+        for (int i = 0; i < 6; i++) {
+            MvcResult claimRes = mockMvc.perform(post("/api/v1/vouchers/TIME15/claim")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + buyerToken))
+                    .andExpect(header().exists(CorrelationIdFilter.RESPONSE_TIME_HEADER))
+                    .andReturn();
+            assertValidResponseTimeHeader(claimRes);
+            if (claimRes.getResponse().getStatus() == 429) {
+                rateLimitedClaim = claimRes;
+            }
+        }
+        assertThat(rateLimitedClaim).isNotNull();
+        JsonNode rlProblem = objectMapper.readTree(rateLimitedClaim.getResponse().getContentAsString());
+        assertThat(rlProblem.get("errorCode").asText()).isEqualTo("RATE_LIMIT_EXCEEDED");
     }
 
     @Test
@@ -292,6 +390,7 @@ class ObservabilityIntegrationTest {
         MvcResult result = mockMvc.perform(get("/v3/api-docs"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.components.schemas.ProblemDetail").exists())
+                .andExpect(jsonPath("$.components.schemas.LatencySummary").exists())
                 .andExpect(jsonPath("$.paths['/api/v1/orders'].post.responses['201'].content['application/json'].schema.$ref").exists())
                 .andExpect(jsonPath("$.paths['/api/v1/orders'].post.responses['409'].content['application/problem+json'].schema.$ref")
                         .value("#/components/schemas/ProblemDetail"))
@@ -317,16 +416,20 @@ class ObservabilityIntegrationTest {
                 .andReturn();
 
         JsonNode root = objectMapper.readTree(result.getResponse().getContentAsString());
-        assertThat(root.path("info").path("version").asText()).isEqualTo("v2.1");
+        assertThat(root.path("info").path("version").asText()).isEqualTo("v2.2");
     }
 
     @Test
     void rootAndIndexHtmlServeInteractivePlaygroundWithoutAuthentication() throws Exception {
         mockMvc.perform(get("/"))
                 .andExpect(status().isOk())
+                .andExpect(header().exists(CorrelationIdFilter.REQUEST_ID_HEADER))
+                .andExpect(header().doesNotExist(CorrelationIdFilter.RESPONSE_TIME_HEADER))
                 .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_HTML))
-                .andExpect(content().string(containsString("FlashSale Order &amp; Inventory Console v2.1")))
+                .andExpect(content().string(containsString("FlashSale Order &amp; Inventory Console v2.2")))
                 .andExpect(content().string(containsString("Rate-Limit Rejected (429)")))
+                .andExpect(content().string(containsString("Checkout p50 / p95 / p99 (ms)")))
+                .andExpect(content().string(containsString("Voucher Claim p50 / p95 (ms)")))
                 .andExpect(content().string(containsString("Flash Voucher Quota &amp; Rate-Limit Race Simulator")))
                 .andExpect(content().string(containsString("End-to-End Order Lifecycle Sandbox")))
                 .andExpect(content().string(containsString("/swagger-ui/index.html")))
@@ -334,9 +437,18 @@ class ObservabilityIntegrationTest {
 
         mockMvc.perform(get("/index.html"))
                 .andExpect(status().isOk())
+                .andExpect(header().doesNotExist(CorrelationIdFilter.RESPONSE_TIME_HEADER))
                 .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_HTML))
                 .andExpect(content().string(containsString("Fire 30 Concurrent Buyers on Limited SKU")))
                 .andExpect(content().string(containsString("Expire Now (TTL Sweep)")));
+    }
+
+    private void assertValidResponseTimeHeader(MvcResult result) {
+        String rawHeader = result.getResponse().getHeader(CorrelationIdFilter.RESPONSE_TIME_HEADER);
+        assertThat(rawHeader).isNotBlank();
+        assertThat(rawHeader).matches("^\\d+\\.\\d{2}$");
+        double parsedMs = Double.parseDouble(rawHeader);
+        assertThat(parsedMs).isGreaterThanOrEqualTo(0.0d);
     }
 
     private MetricsSummaryResponse readMetricsSummary() throws Exception {

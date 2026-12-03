@@ -21,14 +21,14 @@ Concurrency-safe RESTful backend API built with Java 21 (Virtual Threads) and Sp
 
 ```mermaid
 flowchart LR
-    Client["Ops Console (/) / Swagger UI"] --> Filter["CorrelationIdFilter (X-Request-Id + MDC)"]
+    Client["Ops Console (/) / Swagger UI"] --> Filter["CorrelationIdFilter (X-Request-Id + X-Response-Time-Ms)"]
     Filter --> Security["JWT Filter & RBAC<br/>(Spring Security 6)"]
     Security --> RateLimit["FlashSaleRateLimitFilter<br/>(Per-Actor Token Bucket -> 429)"]
     RateLimit --> Controllers["REST Controllers (/api/v1)<br/>RFC 7807 ProblemDetail + requestId"]
-    Controllers --> Facade["OrderPlacementFacade<br/>(Idempotency-Key + Hash)"]
+    Controllers --> Facade["OrderPlacementFacade<br/>(Idempotency-Key + Checkout Timer)"]
     Controllers --> Services["Modular Services<br/>(auth, catalog, voucher, order)"]
     Facade --> Services
-    Services --> Metrics["FlashSaleMetrics<br/>(Micrometer /api/v1/metrics/summary)"]
+    Services --> Metrics["FlashSaleMetrics<br/>(Counters + p50/p95/p99 Timers)"]
     Services --> Cache["Cache-Aside<br/>Caffeine (dev/test) | Redis 7 (docker)"]
     Services --> DB[("H2 PostgreSQL-Mode (dev/test)<br/>PostgreSQL 16 (docker)")]
     Scheduler["OrderExpiryScheduler<br/>(@Scheduled + Clock)"] --> Services
@@ -58,8 +58,8 @@ stateDiagram-v2
   - See [AuthService.java](src/main/java/com/portfolio/flashsale/auth/service/AuthService.java) and [GlobalExceptionHandler.java](src/main/java/com/portfolio/flashsale/common/exception/GlobalExceptionHandler.java).
 - **Per-Actor Token-Bucket Rate Limiting (`FlashSaleRateLimitFilter`) & Java 21 Virtual Threads:** Enables `spring.threads.virtual.enabled: true` and protects burst-sensitive mutation routes (`POST /api/v1/orders`, `POST /api/v1/vouchers/{code}/claim`) per authenticated `userId` (client IP fallback), emitting `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After`, RFC 7807 `429 ProblemDetail`, and incrementing `rateLimitRejected` in Micrometer.
   - See [FlashSaleRateLimitFilter.java](src/main/java/com/portfolio/flashsale/common/ratelimit/FlashSaleRateLimitFilter.java) and [RateLimitProperties.java](src/main/java/com/portfolio/flashsale/common/ratelimit/RateLimitProperties.java).
-- **Observability, Request Correlation & Interactive Ops Console:** `CorrelationIdFilter` propagates `X-Request-Id` into SLF4J `MDC`, response headers, and every `ProblemDetail.requestId`; `FlashSaleMetrics` records live Micrometer counters exposed via `GET /api/v1/metrics/summary`; and `GET /` serves an interactive dark-slate Ops Console to run 30-buyer stock contention bursts, idempotency probes, voucher quota/rate-limit races (`201`/`409`/`429`), and end-to-end order lifecycle transitions (`Confirm`, `Cancel`, and on-demand `POST /api/v1/admin/orders/expire-now`).
-  - See [CorrelationIdFilter.java](src/main/java/com/portfolio/flashsale/common/observability/CorrelationIdFilter.java), [FlashSaleMetrics.java](src/main/java/com/portfolio/flashsale/common/observability/FlashSaleMetrics.java), [AdminOrderController.java](src/main/java/com/portfolio/flashsale/order/api/AdminOrderController.java), and [index.html](src/main/resources/static/index.html).
+- **Observability, Tail-Latency Telemetry & Interactive Ops Console (`v2.2`):** `CorrelationIdFilter` binds `X-Request-Id` into SLF4J `MDC` + `ProblemDetail.requestId` and wraps `/api/**` responses with `ContentCachingResponseWrapper` so `X-Response-Time-Ms` is emitted reliably across `2xx`, `409`, and `429` responses; `FlashSaleMetrics` records both domain counters and Micrometer `Timer` percentile histograms (`p50`, `p95`, `p99`, `max` ms for `flashsale.orders.checkout.latency` and `flashsale.vouchers.claim.latency`) exposed via `GET /api/v1/metrics/summary`; and `GET /` serves an interactive dark-slate Ops Console (`v2.2`) to run 30-buyer stock contention bursts, idempotency probes, voucher quota/rate-limit races (`201`/`409`/`429`), and end-to-end order lifecycle transitions (`Confirm`, `Cancel`, and on-demand `POST /api/v1/admin/orders/expire-now`).
+  - See [CorrelationIdFilter.java](src/main/java/com/portfolio/flashsale/common/observability/CorrelationIdFilter.java), [FlashSaleMetrics.java](src/main/java/com/portfolio/flashsale/common/observability/FlashSaleMetrics.java), [LatencySummary.java](src/main/java/com/portfolio/flashsale/common/observability/LatencySummary.java), [AdminOrderController.java](src/main/java/com/portfolio/flashsale/order/api/AdminOrderController.java), and [index.html](src/main/resources/static/index.html).
 
 ---
 
@@ -122,7 +122,7 @@ Assigned Docker host ports:
 | Module | Method & Path | Access | Description |
 | :--- | :--- | :--- | :--- |
 | Health | `GET /api/v1/health` | Public | Service, active profiles, and DB connectivity probe |
-| Telemetry & UI | `GET /`, `GET /api/v1/metrics/summary` | Public | Interactive concurrency playground & live Micrometer counter snapshot |
+| Telemetry & UI | `GET /`, `GET /api/v1/metrics/summary` | Public | Interactive concurrency playground (`v2.2`) & live Micrometer counter + `p50`/`p95`/`p99` latency snapshot |
 | Auth | `POST /api/v1/auth/register`, `/login`, `/refresh`, `/logout` | Public | Registration, login, refresh token rotation, revocation |
 | Auth | `GET /api/v1/auth/me` | Authenticated | Current authenticated user profile |
 | Catalog | `GET /api/v1/products`, `GET /api/v1/products/{id}` | Public | Paginated search/filter & cached product details |
@@ -186,13 +186,13 @@ Run the full unit, API integration, and multi-threaded concurrency test suite lo
 ./mvnw -B verify
 ```
 
-### Measured Verification Summary (`55` Tests Passing, `0` Failures, `0` Skipped, JaCoCo `>= 89%` Instructions)
+### Measured Verification Summary (`58` Tests Passing, `0` Failures, `0` Skipped, JaCoCo `90.22%` Instructions)
 
 | Test Suite | Tests | What It Verifies |
 | :--- | :---: | :--- |
 | `ApplicationContextIntegrationTest` | 2 | Full Spring context, Flyway `V1` schema on H2 PostgreSQL-mode, `ddl-auto: validate`, `/api/v1/health`, `/v3/api-docs` |
 | `ProductionSecurityGuardTest` | 4 | Fail-fast startup guard rejecting placeholder/short `JWT_SECRET` or default `DB_PASSWORD` under `prod`/`production` profiles |
-| `ObservabilityIntegrationTest` | 5 | `CorrelationIdFilter` UUID generation/echo & MDC cleanup, `ProblemDetail.requestId` on `400`/`401`/`403`/`404`, live Micrometer counters at `/api/v1/metrics/summary`, `@ApiResponses` (`429` included) in `/v3/api-docs`, and `GET /` Ops Console `v2.1` HTML |
+| `ObservabilityIntegrationTest`, `FlashSaleMetricsTest` | 8 | `CorrelationIdFilter` UUID generation/echo & MDC cleanup, `X-Response-Time-Ms` header across `200`/`201`/`409`/`429` responses, `ProblemDetail.requestId` on `400`/`401`/`403`/`404`, live Micrometer counters + `checkoutLatency`/`voucherClaimLatency` `Timer` percentiles at `/api/v1/metrics/summary`, `@ApiResponses` (`429` + `LatencySummary`) in `/v3/api-docs`, and `GET /` Ops Console `v2.2` HTML |
 | `FlashSaleRateLimitFilterTest`, `RateLimitIntegrationTest` | 4 | Per-actor token-bucket refill via `Clock`, `X-Forwarded-For` IP fallback, `429 Too Many Requests` (`Retry-After`, `X-RateLimit-*`, `ProblemDetail.requestId`), actor isolation, and `rateLimitRejected` Micrometer delta |
 | `GlobalExceptionHandlerTest` | 3 | RFC 7807 `ProblemDetail` payloads with `requestId` for domain conflicts, validation field errors, and missing headers |
 | `DevDataSeederTest` | 2 | Idempotent dev seeding on empty DB and skip behavior when users already exist |
@@ -202,21 +202,23 @@ Run the full unit, API integration, and multi-threaded concurrency test suite lo
 | `OrderServiceTest`, `OrderConcurrencyIntegrationTest` | 6 | `Idempotency-Key` replay & payload mismatch `409`, owner isolation `403`, confirm/cancel transitions, **50 concurrent threads buying 10 items -> 10 orders, 40 `409`, 0 oversells** |
 | `OrderExpiryServiceTest`, `OrderExpiryIntegrationTest` | 6 | Deterministic `Clock` TTL expiry without `Thread.sleep`, voucher restoration, concurrent confirm/expiry race safety, `POST /api/v1/admin/orders/expire-now` RBAC & immediate stock release, malformed JSON `400` |
 
-- **JaCoCo Coverage (`.\mvnw.cmd -B verify`, 84 classes):** **89.61%** Instructions (`5,158 / 5,756`, `>= 75%` build gate), **90.62%** Lines (`1,179 / 1,301`), **72.73%** Branches (`192 / 264`).
+- **JaCoCo Coverage (`.\mvnw.cmd -B verify`, 86 classes):** **90.22%** Instructions (`5,571 / 6,175`, `>= 75%` build gate), **91.12%** Lines (`1,262 / 1,385`), **73.68%** Branches (`224 / 304`).
 
-### Concurrent Load Benchmark ([`benchmarks/run_load_benchmark.py`](benchmarks/run_load_benchmark.py) & [`docs/BENCHMARK.md`](docs/BENCHMARK.md))
+### Client vs. Server Tail-Latency Benchmark ([`benchmarks/run_load_benchmark.py`](benchmarks/run_load_benchmark.py), [`docs/BENCHMARK.md`](docs/BENCHMARK.md) & [`docs/benchmark_results.json`](docs/benchmark_results.json))
 
 Measured locally with Python 3 (`urllib.request` + `ThreadPoolExecutor`) against the packaged Spring Boot `3.4.13` JAR on `http://127.0.0.1:8101` (and executed live in CI `docker-smoke` against containerized PostgreSQL 16 + Redis 7 on every push and PR):
 
 ```bash
-python benchmarks/run_load_benchmark.py --base-url http://127.0.0.1:8101 --requests 100 --workers 25 --stock 15 --voucher-quota 10
+python benchmarks/run_load_benchmark.py --base-url http://127.0.0.1:8101 --requests 100 --workers 25 --stock 15 --voucher-quota 10 --json-out docs/benchmark_results.json
 ```
 
-| Wave | Scenario | Status Split | Throughput | p50 | p95 | p99 | Oversells |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Wave 1** | 25 users claiming voucher (`quota=10`) | `10 x 201`, `15 x 409` | **100.19 RPS** | 237.87 ms | 241.12 ms | 241.76 ms | **0** |
-| **Wave 2** | 100 checkout requests across 25 workers (`stock=15`) | `15 x 201`, `85 x 409` | **96.79 RPS** | 67.97 ms | 746.82 ms | 764.87 ms | **0** |
-| **Wave 3** | 25 concurrent retries on same `Idempotency-Key` (+ mutation probe) | `25 x 201` (`1` order, `24` replays) + `409` | **17.49 RPS** | 351.73 ms | 462.04 ms | 511.70 ms | **0** |
+| Wave | Scenario | Status Split | Throughput | Client `p50 / p95 / p99` | Server `X-Response-Time-Ms` `p50 / p95` | Client Overhead (`p95`) | Oversells |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Wave 1** | 25 users claiming voucher (`quota=10`) | `10 x 201`, `15 x 409` | **61.82 RPS** | `378.29 / 385.67 / 386.51 ms` | `320.62 / 370.49 ms` | `15.18 ms` | **0** |
+| **Wave 2** | 100 checkout requests across 25 workers (`stock=15`) | `15 x 201`, `85 x 409` | **66.65 RPS** | `191.01 / 1024.60 / 1037.98 ms` | `161.04 / 980.88 ms` | `43.72 ms` | **0** |
+| **Wave 3** | 25 concurrent retries on same `Idempotency-Key` (+ mutation probe) | `25 x 201` (`1` order, `24` replays) + `409` | **36.60 RPS** | `402.82 / 590.68 / 617.23 ms` | `372.01 / 575.31 ms` | `15.37 ms` | **0** |
+
+- **Service-Layer Micrometer `Timer` Snapshot (`/api/v1/metrics/summary`):** `checkoutLatency` (`n=126`): `p50=167.51 ms`, `p95=737.94 ms`, `p99=747.24 ms`, `max=747.24 ms` | `voucherClaimLatency` (`n=25`): `p50=45.61 ms`, `p95=267.91 ms`, `p99=270.81 ms`, `max=270.81 ms`.
 
 ---
 
@@ -226,7 +228,7 @@ python benchmarks/run_load_benchmark.py --base-url http://127.0.0.1:8101 --reque
 src/
 ├── main/
 │   ├── java/com/portfolio/flashsale/
-│   │   ├── common/          # AppProperties, ClockConfig, CacheConfig, OpenApiConfig, SchedulerConfig, DevDataSeeder, GlobalExceptionHandler, HealthController, ratelimit (FlashSaleRateLimitFilter, RateLimitProperties), observability (CorrelationIdFilter, FlashSaleMetrics, MetricsController, ConsoleViewController)
+│   │   ├── common/          # AppProperties, ClockConfig, CacheConfig, OpenApiConfig, SchedulerConfig, DevDataSeeder, GlobalExceptionHandler, HealthController, ratelimit (FlashSaleRateLimitFilter, RateLimitProperties), observability (CorrelationIdFilter, FlashSaleMetrics, LatencySummary, MetricsController, ConsoleViewController)
 │   │   ├── auth/            # User, RefreshToken, Role, JwtService, JwtAuthenticationFilter, SecurityConfig, SecurityProblemHandler, AuthService, AuthController
 │   │   ├── catalog/         # Product, ProductRepository (@EntityGraph), ProductSpecifications, CatalogService, ProductController, AdminProductController
 │   │   ├── inventory/       # InventoryItem (@Version), InventoryItemRepository (atomic reserve/confirm/release queries)
@@ -235,11 +237,11 @@ src/
 │   └── resources/
 │       ├── application.yml, application-dev.yml, application-test.yml, application-docker.yml
 │       ├── db/migration/V1__init_schema.sql
-│       └── static/index.html # Dark-slate Interactive Ops Console v2.1 (GET /)
+│       └── static/index.html # Dark-slate Interactive Ops Console v2.2 (GET /)
 ├── benchmarks/
-│   └── run_load_benchmark.py # Zero-dependency Python 3 multi-threaded contention benchmark
+│   └── run_load_benchmark.py # Zero-dependency Python 3 client vs server tail-latency contention benchmark
 └── test/
-    └── java/com/portfolio/flashsale/  # 18 unit, MockMvc integration, security-guard, rate-limit, Clock TTL, observability, and CountDownLatch concurrency test suites
+    └── java/com/portfolio/flashsale/  # 19 unit, MockMvc integration, security-guard, rate-limit, Clock TTL, observability, and CountDownLatch concurrency test suites
 ```
 
 ---

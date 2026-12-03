@@ -48,44 +48,49 @@ public class OrderPlacementFacade {
     }
 
     public OrderPlacementResult placeOrder(Long userId, String rawIdempotencyKey, CreateOrderRequest request) {
-        if (!StringUtils.hasText(rawIdempotencyKey)) {
-            throw new BadRequestException("MISSING_IDEMPOTENCY_KEY", "Idempotency-Key header must not be blank");
-        }
-        String idempotencyKey = rawIdempotencyKey.trim();
-        if (idempotencyKey.length() > 128) {
-            throw new BadRequestException("INVALID_IDEMPOTENCY_KEY", "Idempotency-Key header must not exceed 128 characters");
-        }
-
-        Map<Long, Integer> sortedQuantities = aggregateAndSortItems(request);
-        String normalizedVoucherCode = StringUtils.hasText(request.voucherCode())
-                ? request.voucherCode().trim().toUpperCase(Locale.ROOT)
-                : null;
-        String requestHash = computeCanonicalHash(sortedQuantities, normalizedVoucherCode);
-
-        Optional<IdempotencyRecord> existing = idempotencyRecordRepository
-                .findByUserIdAndIdempotencyKey(userId, idempotencyKey);
-        if (existing.isPresent()) {
-            return resolveExistingRecord(existing.get(), requestHash);
-        }
-
+        long startNanos = System.nanoTime();
         try {
-            OrderResponse created = orderService.createOrderTransactionally(
-                    userId,
-                    idempotencyKey,
-                    requestHash,
-                    sortedQuantities,
-                    normalizedVoucherCode
-            );
-            catalogService.evictAllCatalogCaches();
-            flashSaleMetrics.recordOrderReserved();
-            return new OrderPlacementResult(created, false);
-        } catch (DataIntegrityViolationException ex) {
-            Optional<IdempotencyRecord> racedRecord = idempotencyRecordRepository
-                    .findByUserIdAndIdempotencyKey(userId, idempotencyKey);
-            if (racedRecord.isPresent()) {
-                return resolveExistingRecord(racedRecord.get(), requestHash);
+            if (!StringUtils.hasText(rawIdempotencyKey)) {
+                throw new BadRequestException("MISSING_IDEMPOTENCY_KEY", "Idempotency-Key header must not be blank");
             }
-            throw ex;
+            String idempotencyKey = rawIdempotencyKey.trim();
+            if (idempotencyKey.length() > 128) {
+                throw new BadRequestException("INVALID_IDEMPOTENCY_KEY", "Idempotency-Key header must not exceed 128 characters");
+            }
+
+            Map<Long, Integer> sortedQuantities = aggregateAndSortItems(request);
+            String normalizedVoucherCode = StringUtils.hasText(request.voucherCode())
+                    ? request.voucherCode().trim().toUpperCase(Locale.ROOT)
+                    : null;
+            String requestHash = computeCanonicalHash(sortedQuantities, normalizedVoucherCode);
+
+            Optional<IdempotencyRecord> existing = idempotencyRecordRepository
+                    .findByUserIdAndIdempotencyKey(userId, idempotencyKey);
+            if (existing.isPresent()) {
+                return resolveExistingRecord(existing.get(), requestHash);
+            }
+
+            try {
+                OrderResponse created = orderService.createOrderTransactionally(
+                        userId,
+                        idempotencyKey,
+                        requestHash,
+                        sortedQuantities,
+                        normalizedVoucherCode
+                );
+                catalogService.evictAllCatalogCaches();
+                flashSaleMetrics.recordOrderReserved();
+                return new OrderPlacementResult(created, false);
+            } catch (DataIntegrityViolationException ex) {
+                Optional<IdempotencyRecord> racedRecord = idempotencyRecordRepository
+                        .findByUserIdAndIdempotencyKey(userId, idempotencyKey);
+                if (racedRecord.isPresent()) {
+                    return resolveExistingRecord(racedRecord.get(), requestHash);
+                }
+                throw ex;
+            }
+        } finally {
+            flashSaleMetrics.recordOrderCheckoutLatencyNanos(System.nanoTime() - startNanos);
         }
     }
 

@@ -97,31 +97,36 @@ public class VoucherService {
 
     @Transactional
     public VoucherClaimResponse claimVoucher(Long userId, String rawCode) {
-        String code = normalizeCode(rawCode);
-        FlashVoucher voucher = voucherRepository.findByCodeIgnoreCase(code)
-                .orElseThrow(() -> new ResourceNotFoundException("VOUCHER_NOT_FOUND", "Voucher not found: " + code));
+        long startNanos = System.nanoTime();
+        try {
+            String code = normalizeCode(rawCode);
+            FlashVoucher voucher = voucherRepository.findByCodeIgnoreCase(code)
+                    .orElseThrow(() -> new ResourceNotFoundException("VOUCHER_NOT_FOUND", "Voucher not found: " + code));
 
-        Instant now = clock.instant();
-        if (!voucher.isWithinActiveWindow(now)) {
-            throw new ConflictException("VOUCHER_NOT_ACTIVE", "Voucher is not active in the current time window");
-        }
-        if (claimRepository.existsByVoucherIdAndUserId(voucher.getId(), userId)) {
-            throw new ConflictException("VOUCHER_ALREADY_CLAIMED", "You have already claimed voucher " + code);
-        }
+            Instant now = clock.instant();
+            if (!voucher.isWithinActiveWindow(now)) {
+                throw new ConflictException("VOUCHER_NOT_ACTIVE", "Voucher is not active in the current time window");
+            }
+            if (claimRepository.existsByVoucherIdAndUserId(voucher.getId(), userId)) {
+                throw new ConflictException("VOUCHER_ALREADY_CLAIMED", "You have already claimed voucher " + code);
+            }
 
-        int updatedRows = voucherRepository.incrementClaimedCountIfAvailable(voucher.getId(), now);
-        if (updatedRows == 0) {
-            flashSaleMetrics.recordVoucherQuotaConflict();
-            throw new ConflictException("VOUCHER_QUOTA_EXHAUSTED", "Voucher quota has been exhausted for " + code);
-        }
+            int updatedRows = voucherRepository.incrementClaimedCountIfAvailable(voucher.getId(), now);
+            if (updatedRows == 0) {
+                flashSaleMetrics.recordVoucherQuotaConflict();
+                throw new ConflictException("VOUCHER_QUOTA_EXHAUSTED", "Voucher quota has been exhausted for " + code);
+            }
 
-        FlashVoucher voucherRef = voucherRepository.getReferenceById(voucher.getId());
-        User userRef = userRepository.getReferenceById(userId);
-        VoucherClaim savedClaim = claimRepository.saveAndFlush(
-                new VoucherClaim(voucherRef, userRef, VoucherClaimStatus.CLAIMED, now)
-        );
-        flashSaleMetrics.recordVoucherClaimed();
-        return VoucherClaimResponse.of(savedClaim, voucher);
+            FlashVoucher voucherRef = voucherRepository.getReferenceById(voucher.getId());
+            User userRef = userRepository.getReferenceById(userId);
+            VoucherClaim savedClaim = claimRepository.saveAndFlush(
+                    new VoucherClaim(voucherRef, userRef, VoucherClaimStatus.CLAIMED, now)
+            );
+            flashSaleMetrics.recordVoucherClaimed();
+            return VoucherClaimResponse.of(savedClaim, voucher);
+        } finally {
+            flashSaleMetrics.recordVoucherClaimLatencyNanos(System.nanoTime() - startNanos);
+        }
     }
 
     @Transactional(readOnly = true)
