@@ -1,18 +1,13 @@
 # Flash-Sale Order & Inventory Reservation API
 
-> **One-sentence pitch:** A concurrency-safe RESTful backend API built with **Java 21 (Virtual Threads)** and **Spring Boot 3.4** featuring an interactive Ops Console (`v2.1`), per-actor token-bucket rate limiting (`429`), Micrometer telemetry, `X-Request-Id` correlation tracing, limited-quota flash vouchers, idempotent order checkout, and TTL-based inventory reservations without overselling.
+Concurrency-safe RESTful backend API built with Java 21 (Virtual Threads) and Spring Boot 3.4, featuring atomic SQL inventory reservations, idempotent order checkout, limited-quota flash vouchers, per-actor rate limiting, Micrometer telemetry, and an interactive Ops Console (`GET /`).
 
 [![CI](https://github.com/bachiep/flashsale-order-inventory-api/actions/workflows/ci.yml/badge.svg)](https://github.com/bachiep/flashsale-order-inventory-api/actions/workflows/ci.yml)
-![Java 21](https://img.shields.io/badge/Java-21%20LTS-007396?style=flat-square&logo=openjdk&logoColor=white)
-![Spring Boot 3.4](https://img.shields.io/badge/Spring%20Boot-3.4.13-6DB33F?style=flat-square&logo=springboot&logoColor=white)
-![Flyway](https://img.shields.io/badge/Migrations-Flyway-CC0200?style=flat-square)
-![PostgreSQL 16](https://img.shields.io/badge/Database-H2%20%2F%20PostgreSQL%2016-4169E1?style=flat-square&logo=postgresql&logoColor=white)
-![Cache](https://img.shields.io/badge/Cache-Caffeine%20%2F%20Redis%207-DC382D?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ---
 
-## 1. Overview & Motivation
+## Overview
 
 - **Problem:** Under flash-sale traffic spikes, naive read-modify-write order handlers suffer from three classic failures:
   1. **Overselling:** Concurrent checkout requests read stale stock counts before other transactions commit, driving inventory negative.
@@ -22,11 +17,11 @@
 
 ---
 
-## 2. System Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
-    Client["Ops Console v2.1 (/) / Swagger UI"] --> Filter["CorrelationIdFilter (X-Request-Id + MDC)"]
+    Client["Ops Console (/) / Swagger UI"] --> Filter["CorrelationIdFilter (X-Request-Id + MDC)"]
     Filter --> Security["JWT Filter & RBAC<br/>(Spring Security 6)"]
     Security --> RateLimit["FlashSaleRateLimitFilter<br/>(Per-Actor Token Bucket -> 429)"]
     RateLimit --> Controllers["REST Controllers (/api/v1)<br/>RFC 7807 ProblemDetail + requestId"]
@@ -49,7 +44,7 @@ stateDiagram-v2
     PENDING_PAYMENT --> EXPIRED : Expiry Sweep past TTL (Release reserved_qty & restore voucher)
 ```
 
-### Key Technical Highlights (What to Inspect)
+### Core Design Decisions
 
 - **Zero-Oversell Atomic Stock Reservation (`OrderService` & `InventoryItemRepository`):** Aggregates duplicate product lines into a `TreeMap` sorted by `productId ASC` (eliminating circular lock-order deadlocks) and reserves stock with a single conditional SQL update (`WHERE (available_qty - reserved_qty) >= :qty`) rather than in-memory read-modify-write.
   - See [OrderService.java](src/main/java/com/portfolio/flashsale/order/service/OrderService.java) and [InventoryItemRepository.java](src/main/java/com/portfolio/flashsale/inventory/repository/InventoryItemRepository.java).
@@ -61,14 +56,14 @@ stateDiagram-v2
   - See [OrderExpiryService.java](src/main/java/com/portfolio/flashsale/order/service/OrderExpiryService.java).
 - **JWT Rotation with Reuse Detection & RFC 7807 Errors:** Uses `BCrypt`, `jjwt` 0.12.7 Access Tokens, SHA-256 hashed Refresh Tokens rotated on each use (revoking the entire active user token family if an already-rotated token is replayed), and uniform RFC 7807 `ProblemDetail` payloads across both MVC and Security filters.
   - See [AuthService.java](src/main/java/com/portfolio/flashsale/auth/service/AuthService.java) and [GlobalExceptionHandler.java](src/main/java/com/portfolio/flashsale/common/exception/GlobalExceptionHandler.java).
-- **Per-Actor Token-Bucket Rate Limiting (`FlashSaleRateLimitFilter`) & Java 21 Virtual Threads (`v2.1`):** Enables `spring.threads.virtual.enabled: true` and protects burst-sensitive mutation routes (`POST /api/v1/orders`, `POST /api/v1/vouchers/{code}/claim`) per authenticated `userId` (client IP fallback), emitting `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After`, RFC 7807 `429 ProblemDetail`, and incrementing `rateLimitRejected` in Micrometer.
+- **Per-Actor Token-Bucket Rate Limiting (`FlashSaleRateLimitFilter`) & Java 21 Virtual Threads:** Enables `spring.threads.virtual.enabled: true` and protects burst-sensitive mutation routes (`POST /api/v1/orders`, `POST /api/v1/vouchers/{code}/claim`) per authenticated `userId` (client IP fallback), emitting `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After`, RFC 7807 `429 ProblemDetail`, and incrementing `rateLimitRejected` in Micrometer.
   - See [FlashSaleRateLimitFilter.java](src/main/java/com/portfolio/flashsale/common/ratelimit/FlashSaleRateLimitFilter.java) and [RateLimitProperties.java](src/main/java/com/portfolio/flashsale/common/ratelimit/RateLimitProperties.java).
-- **Observability, Request Correlation & Interactive Ops Console (`v2.1`):** `CorrelationIdFilter` propagates `X-Request-Id` into SLF4J `MDC`, response headers, and every `ProblemDetail.requestId`; `FlashSaleMetrics` records live Micrometer counters exposed via `GET /api/v1/metrics/summary`; and `GET /` serves an interactive dark-slate Ops Console to run 30-buyer stock contention bursts, idempotency probes, **voucher quota/rate-limit races (`201`/`409`/`429`)**, and **end-to-end order lifecycle transitions** (`Confirm`, `Cancel`, and on-demand `POST /api/v1/admin/orders/expire-now`).
+- **Observability, Request Correlation & Interactive Ops Console:** `CorrelationIdFilter` propagates `X-Request-Id` into SLF4J `MDC`, response headers, and every `ProblemDetail.requestId`; `FlashSaleMetrics` records live Micrometer counters exposed via `GET /api/v1/metrics/summary`; and `GET /` serves an interactive dark-slate Ops Console to run 30-buyer stock contention bursts, idempotency probes, voucher quota/rate-limit races (`201`/`409`/`429`), and end-to-end order lifecycle transitions (`Confirm`, `Cancel`, and on-demand `POST /api/v1/admin/orders/expire-now`).
   - See [CorrelationIdFilter.java](src/main/java/com/portfolio/flashsale/common/observability/CorrelationIdFilter.java), [FlashSaleMetrics.java](src/main/java/com/portfolio/flashsale/common/observability/FlashSaleMetrics.java), [AdminOrderController.java](src/main/java/com/portfolio/flashsale/order/api/AdminOrderController.java), and [index.html](src/main/resources/static/index.html).
 
 ---
 
-## 3. Tech Stack
+## Tech Stack
 
 | Layer | Technology | Purpose |
 | :--- | :--- | :--- |
@@ -83,7 +78,7 @@ stateDiagram-v2
 
 ---
 
-## 4. Quick Start (Run Locally in < 3 Minutes)
+## Quick Start
 
 ### Option A: Standalone Run (JDK 21 Only — No Docker Required)
 
@@ -111,7 +106,7 @@ Assigned Docker host ports:
 
 ### Interactive Docs, Live Ops Console & Seeded Demo Data
 
-- **Live Ops Console (`v2.1`):** `http://localhost:8101/`
+- **Live Ops Console:** `http://localhost:8101/`
 - **Swagger UI:** `http://localhost:8101/swagger-ui/index.html` (or `/swagger-ui.html`)
 - **Live Telemetry Summary:** `http://localhost:8101/api/v1/metrics/summary`
 - **Health Endpoint:** `http://localhost:8101/api/v1/health`
@@ -142,7 +137,7 @@ Assigned Docker host ports:
 
 ---
 
-## 5. Sample Workflow (`curl`)
+## Sample API Workflow (`curl`)
 
 ```bash
 # 1. Login as the seeded demo customer
@@ -179,7 +174,7 @@ curl -s -X POST http://localhost:8101/api/v1/orders/1/confirm \
 
 ---
 
-## 6. Testing & Verification
+## Testing & Benchmarks
 
 Run the full unit, API integration, and multi-threaded concurrency test suite locally without Docker:
 
@@ -225,7 +220,7 @@ python benchmarks/run_load_benchmark.py --base-url http://127.0.0.1:8101 --reque
 
 ---
 
-## 7. Project Structure
+## Project Structure
 
 ```text
 src/
@@ -249,7 +244,7 @@ src/
 
 ---
 
-## 8. Future Improvements & Known Tradeoffs
+## Tradeoffs & Limitations
 
 - **Hot-SKU Contention at High Scale:** The current design relies on PostgreSQL row-level locks during the conditional `UPDATE inventory_items` statement, which is optimal for ACID correctness in a Modular Monolith. At extreme flash-sale scale (>1,000 RPS on a single SKU), a Redis Lua pre-decrement gate or partitioned queue can absorb spikes in front of the relational database.
 - **Transactional Outbox for Notifications:** Order confirmation and expiration currently update state synchronously in a single ACID transaction; adding an outbox table with a background publisher would decouple email/push notifications without distributed 2-phase commits.
